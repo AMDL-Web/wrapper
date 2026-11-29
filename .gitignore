@@ -118,5 +118,10 @@ run.cpp
 build-run.sh
 build-run/
 
-# The manager is a Go module.
+# The manager and vz runner are Go modules.
 !manager/go.mod
+!vz/go.mod
+
+# Apple Virtualization.framework (amdl-vz) generated assets
+vz/dist/
+vz/.cache/
