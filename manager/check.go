@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -36,6 +37,7 @@ func (m *Manager) handleCheck(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	ready := a != nil && a.ready()
+	useDecryptSample := a != nil && a.caps != nil && !a.caps.Key && a.caps.DecryptSample
 	m.mu.Unlock()
 	if a == nil {
 		failure("no such account").write(w)
@@ -46,8 +48,22 @@ func (m *Manager) handleCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	start := time.Now()
-	query := url.Values{"adamId": {"0"}, "uri": {prefetchKeyURI}}.Encode()
-	reply, err := m.callLite(a, a.slots, http.MethodGet, "/key", query, nil)
+	var (
+		reply []byte
+		err   error
+	)
+	if useDecryptSample {
+		// 16 zero bytes in base64; exercises the native prefetch key lane when /key is absent.
+		body, _ := json.Marshal(map[string]string{
+			"adamId": "0",
+			"uri":    prefetchKeyURI,
+			"sample": "AAAAAAAAAAAAAAAAAAAAAA==",
+		})
+		reply, err = m.callLite(a, a.slots, http.MethodPost, "/decrypt-sample", "", body)
+	} else {
+		query := url.Values{"adamId": {"0"}, "uri": {prefetchKeyURI}}.Encode()
+		reply, err = m.callLite(a, a.slots, http.MethodGet, "/key", query, nil)
+	}
 	if err != nil {
 		failure(fmt.Sprintf("the wrapper did not answer: %v", err)).write(w)
 		return

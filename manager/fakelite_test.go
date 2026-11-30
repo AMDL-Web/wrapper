@@ -31,6 +31,8 @@ func TestMain(m *testing.M) {
 	switch {
 	case os.Getenv("FAKE_LITE") == "1":
 		os.Exit(fakeLite(os.Args[1:]))
+	case os.Getenv("FAKE_NATIVE_LITE") == "1":
+		os.Exit(fakeNativeLite(os.Args[1:]))
 	case os.Getenv("FAKE_SLEEP") == "1":
 		time.Sleep(5 * time.Minute)
 		os.Exit(0)

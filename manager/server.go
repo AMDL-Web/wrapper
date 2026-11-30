@@ -63,6 +63,7 @@ func (m *Manager) mainServer() *http.Server {
 	mux.HandleFunc("/key", m.resource("/key"))
 	mux.HandleFunc("/lyrics", m.resource("/lyrics"))
 	mux.HandleFunc("/license", m.handleLicense)
+	mux.HandleFunc("/decrypt-sample", m.handleDecryptSample)
 	mux.HandleFunc("/login", m.handleLogin)
 	mux.HandleFunc("/logout", m.handleLogout)
 	mux.HandleFunc("/check", m.handleCheck)
@@ -97,10 +98,11 @@ func readObject(r *http.Request, into any) ([]byte, string) {
 }
 
 type instanceStatus struct {
-	ID     string `json:"id"`
-	Region string `json:"region"`
-	Name   string `json:"name"`
-	Ready  bool   `json:"ready"`
+	ID           string        `json:"id"`
+	Region       string        `json:"region"`
+	Name         string        `json:"name"`
+	Ready        bool          `json:"ready"`
+	Capabilities *capabilities `json:"capabilities,omitempty"`
 }
 
 func (m *Manager) handleStatus(w http.ResponseWriter, _ *http.Request) {
@@ -108,15 +110,37 @@ func (m *Manager) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	regions := []string{}
 	seen := map[string]bool{}
 	instances := make([]instanceStatus, 0, len(m.accounts))
+	hasCaps := false
+	allKey := true
+	anyDecryptSample := false
 	for _, a := range m.accounts {
 		ready := a.ready()
-		instances = append(instances, instanceStatus{ID: a.id, Region: a.region, Name: a.name, Ready: ready})
-		if key := strings.ToLower(a.region); ready && !seen[key] {
-			seen[key] = true
-			regions = append(regions, a.region)
+		var instCaps *capabilities
+		if a.caps != nil {
+			c := *a.caps
+			instCaps = &c
+		}
+		instances = append(instances, instanceStatus{ID: a.id, Region: a.region, Name: a.name, Ready: ready, Capabilities: instCaps})
+		if ready {
+			if key := strings.ToLower(a.region); !seen[key] {
+				seen[key] = true
+				regions = append(regions, a.region)
+			}
+			if a.caps != nil {
+				hasCaps = true
+				if !a.caps.Key {
+					allKey = false
+				}
+				if a.caps.DecryptSample {
+					anyDecryptSample = true
+				}
+			}
 		}
 	}
 	data := map[string]any{"regions": regions, "clientCount": len(m.accounts), "ready": m.ready, "instances": instances}
+	if hasCaps {
+		data["capabilities"] = capabilities{Key: allKey, DecryptSample: anyDecryptSample}
+	}
 	m.mu.Unlock()
 	success(data).write(w)
 }

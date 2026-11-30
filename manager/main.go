@@ -29,12 +29,14 @@ import (
 // config is the parsed command line.
 type config struct {
 	host, proxy, launcher     string
+	nativeRuntime             string
+	dataDirFlag               string
 	port, adminPort           int
 	payloadURL, payloadSHA256 string
 	prepare, updateWrapper    bool
 	// guest enables POST /shutdown (WRAPPER_MANAGER_GUEST=1).
 	guest bool
-	// dataDir is the absolute path of data/ in the working directory.
+	// dataDir is the absolute path of data/ (or -data-dir).
 	dataDir string
 	// apiKey, from API_KEY, is the key every request to the main port but
 	// the panel's page has to bring as "Authorization: Bearer <key>"; ""
@@ -62,7 +64,9 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 	fs.StringVar(&c.host, "host", "localhost", "bind address of the main HTTP server")
 	fs.IntVar(&c.port, "port", 8080, "port of the main HTTP server")
 	fs.StringVar(&c.proxy, "proxy", "", "proxy URL for outbound requests, also passed to wrapper-lite")
-	fs.StringVar(&c.launcher, "launcher", "rootless", "rootless (user namespaces) or root")
+	fs.StringVar(&c.launcher, "launcher", "rootless", "rootless (user namespaces), root, or native")
+	fs.StringVar(&c.nativeRuntime, "native-runtime", "", "native-lite runtime directory containing native-lite-server (needs -launcher native)")
+	fs.StringVar(&c.dataDirFlag, "data-dir", "", "directory for account state (default: data/ in the working directory)")
 	fs.StringVar(&c.payloadURL, "payload-url", "", "wrapper-lite payload zip to install instead of the default")
 	fs.StringVar(&c.payloadSHA256, "payload-sha256", "", "required sha256 of the payload zip (needs -payload-url)")
 	fs.BoolVar(&c.prepare, "prepare", false, "install the payload and exit")
@@ -74,8 +78,11 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 	if fs.NArg() > 0 {
 		return c, usageError{fmt.Sprintf("unexpected argument %q", fs.Arg(0))}
 	}
-	if c.launcher != "rootless" && c.launcher != "root" {
-		return c, usageError{fmt.Sprintf("-launcher must be rootless or root, not %q", c.launcher)}
+	if c.launcher != "rootless" && c.launcher != "root" && c.launcher != "native" {
+		return c, usageError{fmt.Sprintf("-launcher must be rootless, root or native, not %q", c.launcher)}
+	}
+	if c.launcher == "native" && c.nativeRuntime == "" {
+		return c, usageError{"-launcher native needs -native-runtime"}
 	}
 	if c.payloadSHA256 != "" {
 		if c.payloadURL == "" {
@@ -116,18 +123,41 @@ func run(args []string, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "wrapper-manager: API_KEY is shorter than %d characters; make one with amdl wrapper keygen\n", minKeyLength)
 		return 2
 	}
-	if cfg.dataDir, err = filepath.Abs("data"); err != nil {
+	dataTarget := cfg.dataDirFlag
+	if dataTarget == "" {
+		dataTarget = "data"
+	}
+	if cfg.dataDir, err = filepath.Abs(dataTarget); err != nil {
 		fmt.Fprintln(stderr, "wrapper-manager:", err)
 		return 1
 	}
+	if cfg.nativeRuntime != "" {
+		if cfg.nativeRuntime, err = filepath.Abs(cfg.nativeRuntime); err != nil {
+			fmt.Fprintln(stderr, "wrapper-manager:", err)
+			return 1
+		}
+	}
 	logger := log.New(os.Stdout, "", log.LstdFlags)
 	p := newPayload(cfg, logger)
-	if cfg.payloadURL == "" && runtime.GOARCH != "amd64" {
+	if cfg.launcher != "native" && cfg.payloadURL == "" && runtime.GOARCH != "amd64" {
 		if !p.installed() {
 			fmt.Fprintf(stderr, "wrapper-manager: there is no default wrapper-lite payload for %s; pass -payload-url\n", runtime.GOARCH)
 			return 2
 		}
 		p.acceptInstalled = true
+	}
+
+	if cfg.launcher == "native" {
+		srvBin := nativeServerBinary(cfg.nativeRuntime)
+		if st, err := os.Stat(srvBin); err != nil || st.IsDir() {
+			fmt.Fprintln(stderr, "wrapper-manager: native runtime has no native-lite-server")
+			return 2
+		}
+		if cfg.prepare || cfg.updateWrapper {
+			logger.Printf("native launcher uses %s; no payload step", cfg.nativeRuntime)
+			return 0
+		}
+		return serve(cfg, logger)
 	}
 
 	if cfg.updateWrapper {

@@ -29,10 +29,12 @@ const cancelWait = 10 * time.Second
 
 // login is one wrapper-lite login child for one account id.
 type login struct {
-	id       string
-	username string
-	dir      string
-	proc     *process
+	id        string
+	username  string
+	dir       string
+	proc      *process
+	jsonStdin bool
+	challenge int // macOS native_auth 2FA challenge id; guarded by Manager.mu
 
 	prompted   chan struct{} // lite asked for the two-step code
 	promptOnce sync.Once
@@ -146,14 +148,33 @@ func (m *Manager) beginLogin(l *login, password string) error {
 	if err := os.RemoveAll(l.dir); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(l.dir, 0o777); err != nil {
+	dirPerm := os.FileMode(0o777)
+	if m.cfg.launcher == "native" {
+		dirPerm = 0o700
+	}
+	if err := os.MkdirAll(l.dir, dirPerm); err != nil {
 		return err
 	}
-	args := []string{"--login", l.username + ":" + password, "--code-from-file", "--base-dir", "/data/instances/" + l.id}
-	if m.cfg.proxy != "" {
-		args = append(args, "--proxy", m.cfg.proxy)
+	var args []string
+	var opts processOptions
+	var jsonStdin bool
+	if m.cfg.launcher == "native" {
+		args, opts.env, jsonStdin = nativeLoginCommand(m.cfg.nativeRuntime, l.dir, l.username, password, m.cfg.proxy)
+		opts.wantStdin = jsonStdin
+	} else {
+		args = []string{"--login", l.username + ":" + password, "--code-from-file", "--base-dir", "/data/instances/" + l.id}
+		if m.cfg.proxy != "" {
+			args = append(args, "--proxy", m.cfg.proxy)
+		}
 	}
-	p, err := startProcess(m.launcherPath, m.wrapperDir, args, func(line string) {
+	p, err := startProcessWithOptions(m.launcherPath, m.wrapperDir, args, opts, func(line string) {
+		if ch, ok := parseDarwinAuthTwoFactor(line); ok {
+			m.mu.Lock()
+			l.challenge = ch
+			m.mu.Unlock()
+			l.promptOnce.Do(func() { close(l.prompted) })
+			return
+		}
 		if strings.Contains(strings.ToLower(line), "enter your 2fa code") {
 			l.promptOnce.Do(func() { close(l.prompted) })
 		}
@@ -161,8 +182,20 @@ func (m *Manager) beginLogin(l *login, password string) error {
 	if err != nil {
 		return err
 	}
+	if jsonStdin {
+		payload, encErr := formatDarwinAuthCredentials(l.username, password)
+		if encErr != nil {
+			p.kill()
+			return encErr
+		}
+		if _, werr := p.stdin.Write(payload); werr != nil {
+			p.kill()
+			return fmt.Errorf("sending login credentials: %w", werr)
+		}
+	}
 	m.mu.Lock()
 	l.proc = p
+	l.jsonStdin = jsonStdin
 	m.mu.Unlock()
 	m.logger.Printf("login of %s started", l.id[:8])
 	return nil
@@ -312,12 +345,31 @@ func (m *Manager) submitCode(ctx context.Context, username, code string) reply {
 	id := instanceID(username)
 	m.mu.Lock()
 	l := m.logins[id]
+	var jsonStdin bool
+	var challenge int
+	var proc *process
+	if l != nil {
+		jsonStdin, challenge, proc = l.jsonStdin, l.challenge, l.proc
+	}
 	m.mu.Unlock()
 	if l == nil || !isClosed(l.prompted) || isClosed(l.aborted) || isClosed(l.settled) {
 		return failure(msgNoPending)
 	}
-	if err := writeFileDurably(filepath.Join(l.dir, "2fa.txt"), []byte(strings.TrimSpace(code)+"\n")); err != nil {
-		return failure(fmt.Sprintf("writing the code failed: %v", err))
+	if jsonStdin {
+		if proc == nil || proc.stdin == nil {
+			return failure(msgNoPending)
+		}
+		payload, err := formatDarwinAuthVerifyCode(challenge, code)
+		if err != nil {
+			return failure(err.Error())
+		}
+		if _, err := proc.stdin.Write(payload); err != nil {
+			return failure(fmt.Sprintf("writing the code failed: %v", err))
+		}
+	} else {
+		if err := writeFileDurably(filepath.Join(l.dir, "2fa.txt"), []byte(strings.TrimSpace(code)+"\n")); err != nil {
+			return failure(fmt.Sprintf("writing the code failed: %v", err))
+		}
 	}
 	return m.waitLogin(ctx, l, false)
 }

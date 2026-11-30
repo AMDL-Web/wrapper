@@ -1,0 +1,251 @@
+// Copyright (c) 2026 AMDL-Web contributors. SPDX-License-Identifier: MIT
+
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestPrepareNativeAccountDir(t *testing.T) {
+	origGOOS := nativeHostGOOS
+	nativeHostGOOS = "darwin"
+	defer func() { nativeHostGOOS = origGOOS }()
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "ANDROID_ID"), []byte("a1b2c3d4e5f60718\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mpl := filepath.Join(dir, "mpl_db")
+	if err := os.MkdirAll(mpl, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mpl, "library.sqlitedb"), []byte("db-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := prepareNativeAccountDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	gotID, err := os.ReadFile(filepath.Join(dir, "device-id"))
+	if err != nil {
+		t.Fatalf("device-id not created: %v", err)
+	}
+	if string(gotID) != "a1b2c3d4e5f60718" {
+		t.Fatalf("device-id = %q, want a1b2c3d4e5f60718", string(gotID))
+	}
+	gotDB, err := os.ReadFile(filepath.Join(dir, "library.sqlitedb"))
+	if err != nil {
+		t.Fatalf("flattened sqlite not created: %v", err)
+	}
+	if string(gotDB) != "db-bytes" {
+		t.Fatalf("flattened sqlite = %q, want db-bytes", string(gotDB))
+	}
+}
+
+func TestParseFlagsNativeAndDataDir(t *testing.T) {
+	var buf bytes.Buffer
+	if _, err := parseFlags([]string{"-launcher", "native"}, &buf); err == nil {
+		t.Fatal("expected error when -native-runtime is missing")
+	}
+	cfg, err := parseFlags([]string{"-launcher", "native", "-native-runtime", "/tmp/rt", "-data-dir", "/tmp/acc"}, &buf)
+	if err != nil {
+		t.Fatalf("parseFlags failed: %v", err)
+	}
+	if cfg.launcher != "native" || cfg.nativeRuntime != "/tmp/rt" || cfg.dataDirFlag != "/tmp/acc" {
+		t.Fatalf("unexpected cfg: %+v", cfg)
+	}
+}
+
+func TestNativeLauncherEndToEnd(t *testing.T) {
+	origGOOS := nativeHostGOOS
+	nativeHostGOOS = "darwin"
+	defer func() { nativeHostGOOS = origGOOS }()
+
+	dataDir := t.TempDir()
+	runtimeDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(runtimeDir, "runtime"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(runtimeDir, "native-lite-server")
+	body := fmt.Sprintf("#!/bin/sh\nexec env FAKE_NATIVE_LITE=1 %q \"$@\"\n", os.Args[0])
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed an existing account to test serve + capabilities + /decrypt-sample + /check.
+	id := instanceID("seed@example.com")
+	accDir := filepath.Join(dataDir, "instances", id)
+	if err := os.MkdirAll(accDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(accDir, "ANDROID_ID"), []byte("1122334455667788\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeRegistry(filepath.Join(dataDir, "instances.json"), []regEntry{{ID: id, Name: "seed@example.com"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	m := newManager(config{
+		launcher:      "native",
+		nativeRuntime: runtimeDir,
+		dataDir:       dataDir,
+	}, log.New(io.Discard, "", 0))
+	m.readyTimeout = 10 * time.Second
+	m.pollEvery = 50 * time.Millisecond
+	m.restartMin = 100 * time.Millisecond
+	m.boot()
+	defer m.stopAll(2 * time.Second)
+
+	srv := httptest.NewServer(m.mainServer().Handler)
+	defer srv.Close()
+
+	// Wait for seeded account to come up.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := http.Get(srv.URL + "/status")
+		if err == nil {
+			var st struct {
+				Code int `json:"code"`
+				Data struct {
+					Ready        bool          `json:"ready"`
+					Regions      []string      `json:"regions"`
+					Capabilities *capabilities `json:"capabilities"`
+					Instances    []struct {
+						ID           string        `json:"id"`
+						Ready        bool          `json:"ready"`
+						Capabilities *capabilities `json:"capabilities"`
+					} `json:"instances"`
+				} `json:"data"`
+			}
+			_ = json.NewDecoder(resp.Body).Decode(&st)
+			resp.Body.Close()
+			if st.Code == 0 && st.Data.Ready && len(st.Data.Instances) == 1 && st.Data.Instances[0].Ready {
+				if st.Data.Capabilities == nil || st.Data.Capabilities.Key || !st.Data.Capabilities.DecryptSample {
+					t.Fatalf("unexpected capabilities: %+v", st.Data.Capabilities)
+				}
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// Verify POST /decrypt-sample forwards to native-lite-server.
+	decReq := `{"adamId":"0","uri":"skd://itunes.apple.com/P000000000/s1/e1","sample":"AAAAAAAAAAAAAAAAAAAAAA=="}`
+	resp, err := http.Post(srv.URL+"/decrypt-sample", "application/json", strings.NewReader(decReq))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decEnv struct {
+		Code int `json:"code"`
+		Data struct {
+			Sample string `json:"sample"`
+		} `json:"data"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&decEnv)
+	resp.Body.Close()
+	if decEnv.Code != 0 || decEnv.Data.Sample != "REVDUllQVEVEX1NBTVBMRQ==" {
+		t.Fatalf("unexpected /decrypt-sample response: %+v", decEnv)
+	}
+
+	// Verify POST /check uses /decrypt-sample fallback when key=false.
+	chkResp, err := http.Post(srv.URL+"/check", "application/json", strings.NewReader(fmt.Sprintf(`{"id":%q}`, id)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chkEnv struct {
+		Code int `json:"code"`
+	}
+	_ = json.NewDecoder(chkResp.Body).Decode(&chkEnv)
+	chkResp.Body.Close()
+	if chkEnv.Code != 0 {
+		t.Fatalf("expected /check to succeed via /decrypt-sample fallback, got code %d", chkEnv.Code)
+	}
+
+	// Verify darwin stdin-JSON --authenticate login with 2FA.
+	loginResp, err := http.Post(srv.URL+"/login", "application/json", strings.NewReader(`{"username":"2fa-user@example.com","password":"secret"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var loginEnv struct {
+		Code int `json:"code"`
+	}
+	_ = json.NewDecoder(loginResp.Body).Decode(&loginEnv)
+	loginResp.Body.Close()
+	if loginEnv.Code != 2 {
+		t.Fatalf("expected 2FA prompt code=2, got %d", loginEnv.Code)
+	}
+
+	codeResp, err := http.Post(srv.URL+"/login", "application/json", strings.NewReader(`{"username":"2fa-user@example.com","password":"secret","code":"123456"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var codeEnv struct {
+		Code int `json:"code"`
+	}
+	_ = json.NewDecoder(codeResp.Body).Decode(&codeEnv)
+	codeResp.Body.Close()
+	if codeEnv.Code != 0 {
+		t.Fatalf("expected login completion code=0, got %d", codeEnv.Code)
+	}
+}
+
+func fakeNativeLite(args []string) int {
+	if len(args) >= 2 && args[0] == "--authenticate" {
+		dir := args[1]
+		sc := bufio.NewScanner(os.Stdin)
+		if !sc.Scan() {
+			return 1
+		}
+		var creds struct {
+			Username string `json:"username"`
+			Password string `json:"password"`
+		}
+		if json.Unmarshal(sc.Bytes(), &creds) != nil || creds.Username == "" {
+			return 1
+		}
+		if strings.Contains(creds.Username, "2fa") {
+			fmt.Println(`{"event":"twoFactorRequired","challenge":1,"timeoutSeconds":180}`)
+			if !sc.Scan() {
+				return 1
+			}
+			var verify struct {
+				Method    string `json:"method"`
+				Challenge int    `json:"challenge"`
+				Code      string `json:"code"`
+			}
+			if json.Unmarshal(sc.Bytes(), &verify) != nil || verify.Method != "verify-code" || verify.Code != "123456" {
+				return 1
+			}
+		}
+		_ = os.WriteFile(filepath.Join(dir, "STOREFRONT_ID"), []byte("us"), 0o600)
+		_ = os.WriteFile(filepath.Join(dir, "MUSIC_TOKEN"), []byte("tok-"+creds.Username), 0o600)
+		return 0
+	}
+	if len(args) >= 3 && args[0] == "--serve" {
+		port := args[2]
+		mux := http.NewServeMux()
+		mux.HandleFunc("/status", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"code":0,"data":{"regions":["us"],"name":"","capabilities":{"key":false,"decryptSample":true}}}`))
+		})
+		mux.HandleFunc("/decrypt-sample", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"code":0,"data":{"adamId":"0","keyUri":"skd://itunes.apple.com/P000000000/s1/e1","decryptedBytes":16,"sample":"REVDUllQVEVEX1NBTVBMRQ=="}}`))
+		})
+		_ = http.ListenAndServe("127.0.0.1:"+port, mux)
+		return 0
+	}
+	return 2
+}

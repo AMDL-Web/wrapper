@@ -36,6 +36,7 @@ type account struct {
 	dead   bool   // the service runs but its Apple session no longer works
 	// deadRegion is the region of a dead session, back if it recovers.
 	deadRegion string
+	caps       *capabilities
 	port       int
 	proc       *process
 	run        *serviceRun
@@ -97,13 +98,22 @@ type Manager struct {
 
 func newManager(cfg config, logger *log.Logger) *Manager {
 	wrapperDir := filepath.Join(cfg.dataDir, "wrapper")
+	instancesDir := filepath.Join(wrapperDir, "rootfs", "data", "instances")
+	launcherPath := filepath.Join(wrapperDir, launcherName(cfg.launcher))
+	if cfg.launcher == "native" {
+		// Native mode has no chroot/rootfs: keep account state directly under
+		// dataDir/instances and execute the host binary from nativeRuntime.
+		wrapperDir = cfg.nativeRuntime
+		instancesDir = filepath.Join(cfg.dataDir, "instances")
+		launcherPath = nativeServerBinary(cfg.nativeRuntime)
+	}
 	return &Manager{
 		cfg:          cfg,
 		logger:       logger,
 		wrapperDir:   wrapperDir,
-		instancesDir: filepath.Join(wrapperDir, "rootfs", "data", "instances"),
+		instancesDir: instancesDir,
 		registryPath: filepath.Join(cfg.dataDir, "instances.json"),
-		launcherPath: filepath.Join(wrapperDir, launcherName(cfg.launcher)),
+		launcherPath: launcherPath,
 		lites:        liteClient(),
 		catalog:      newCatalog(&http.Client{Timeout: 60 * time.Second, Transport: outboundTransport(cfg.proxy)}),
 		requestStop:  func() {},
@@ -226,12 +236,20 @@ func (m *Manager) superviseLoop(a *account, run *serviceRun, p *process) {
 			if time.Since(up) > time.Minute {
 				backoff = m.restartMin
 			}
-			m.logger.Printf("wrapper %s is down (%s); restarting in %s", a.short(), exitText(p), backoff)
+			wait := backoff
+			nextBackoff := min(2*backoff, m.restartMax)
+			if m.cfg.launcher == "native" && p.exitCode() == 124 {
+				// Exit 124 is native-lite's intentional watchdog recycle;
+				// restart promptly without exponential backoff.
+				wait = min(250*time.Millisecond, m.restartMin)
+				nextBackoff = m.restartMin
+			}
+			m.logger.Printf("wrapper %s is down (%s); restarting in %s", a.short(), exitText(p), wait)
 			p = nil
-			if !waitOrStop(run.stop, backoff) {
+			if !waitOrStop(run.stop, wait) {
 				return
 			}
-			backoff = min(2*backoff, m.restartMax)
+			backoff = nextBackoff
 		case <-run.stop:
 			if run.graceful {
 				p.terminate(3 * time.Second)
@@ -262,14 +280,25 @@ func (m *Manager) startService(a *account, stop <-chan struct{}) (*process, erro
 	if err != nil {
 		return nil, err
 	}
-	args := []string{"--base-dir", "/data/instances/" + a.id, "--host", "127.0.0.1", "--port", strconv.Itoa(port), "--log-level", "info"}
-	if m.cfg.proxy != "" {
-		args = append(args, "--proxy", m.cfg.proxy)
+	var args []string
+	var opts processOptions
+	if m.cfg.launcher == "native" {
+		dir := m.accountDir(a.id)
+		if err := prepareNativeAccountDir(dir); err != nil {
+			m.releasePort(port)
+			return nil, fmt.Errorf("prepare native account dir: %w", err)
+		}
+		args, opts.env = nativeServeCommand(m.cfg.nativeRuntime, dir, port, m.cfg.proxy)
+	} else {
+		args = []string{"--base-dir", "/data/instances/" + a.id, "--host", "127.0.0.1", "--port", strconv.Itoa(port), "--log-level", "info"}
+		if m.cfg.proxy != "" {
+			args = append(args, "--proxy", m.cfg.proxy)
+		}
 	}
 	var p *process
 	watch := &sessionWatch{m: m, a: a}
 	prefix := "[wrapper " + a.short() + "] "
-	p, err = startProcess(m.launcherPath, m.wrapperDir, args, func(line string) {
+	p, err = startProcessWithOptions(m.launcherPath, m.wrapperDir, args, opts, func(line string) {
 		m.logger.Print(prefix + line)
 		watch.see(line)
 	})
@@ -278,14 +307,14 @@ func (m *Manager) startService(a *account, stop <-chan struct{}) (*process, erro
 		return nil, err
 	}
 	watch.setProcess(p)
-	region, err := m.waitRegion(p, port, stop)
+	region, caps, err := m.waitRegion(p, port, stop)
 	if err != nil {
 		p.kill()
 		m.releasePort(port)
 		return nil, err
 	}
 	m.mu.Lock()
-	a.proc, a.port, a.region, a.dead = p, port, region, false
+	a.proc, a.port, a.region, a.dead, a.caps = p, port, region, false, caps
 	m.markUp(a)
 	m.mu.Unlock()
 	m.logger.Printf("wrapper %s is up in region %s on port %d", a.short(), region, port)
@@ -295,45 +324,47 @@ func (m *Manager) startService(a *account, stop <-chan struct{}) (*process, erro
 
 // waitRegion polls lite's /status until it reports a region, the process
 // exits, stop closes or readyTimeout passes.
-func (m *Manager) waitRegion(p *process, port int, stop <-chan struct{}) (string, error) {
+func (m *Manager) waitRegion(p *process, port int, stop <-chan struct{}) (string, *capabilities, error) {
 	deadline := time.NewTimer(m.readyTimeout)
 	defer deadline.Stop()
 	for {
-		if region := m.liteRegion(port); region != "" {
-			return region, nil
+		if region, caps := m.liteStatus(port); region != "" {
+			return region, caps, nil
 		}
 		select {
 		case <-p.done:
-			return "", fmt.Errorf("it exited (%s) before reporting a region", exitText(p))
+			return "", nil, fmt.Errorf("it exited (%s) before reporting a region", exitText(p))
 		case <-stop:
-			return "", errors.New("stopped")
+			return "", nil, errors.New("stopped")
 		case <-deadline.C:
-			return "", fmt.Errorf("it reported no region within %s", m.readyTimeout)
+			return "", nil, fmt.Errorf("it reported no region within %s", m.readyTimeout)
 		case <-time.After(m.pollEvery):
 		}
 	}
 }
 
-// liteRegion is the first region lite's /status on port reports, or "".
-func (m *Manager) liteRegion(port int) string {
+// liteStatus reads the first region and optional capabilities block from lite's
+// GET /status on port.
+func (m *Manager) liteStatus(port int) (string, *capabilities) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:"+strconv.Itoa(port)+"/status", nil)
 	resp, err := m.lites.Do(req)
 	if err != nil {
-		return ""
+		return "", nil
 	}
 	defer resp.Body.Close()
 	var body struct {
 		Code *int `json:"code"`
 		Data struct {
-			Regions []string `json:"regions"`
+			Regions      []string      `json:"regions"`
+			Capabilities *capabilities `json:"capabilities"`
 		} `json:"data"`
 	}
 	if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body) != nil || body.Code == nil || *body.Code != 0 || len(body.Data.Regions) == 0 {
-		return ""
+		return "", nil
 	}
-	return strings.TrimSpace(body.Data.Regions[0])
+	return strings.TrimSpace(body.Data.Regions[0]), body.Data.Capabilities
 }
 
 // markUp records that a came up; the manager is ready once every account
@@ -366,7 +397,7 @@ func (m *Manager) down(a *account, p *process) {
 		return
 	}
 	delete(m.ports, a.port)
-	a.proc, a.port, a.region, a.dead, a.deadRegion = nil, 0, "", false, ""
+	a.proc, a.port, a.region, a.dead, a.deadRegion, a.caps = nil, 0, "", false, "", nil
 }
 
 // claimPort picks a free loopback port no running service of this manager

@@ -128,6 +128,31 @@ func (m *Manager) handleLicense(w http.ResponseWriter, r *http.Request) {
 	m.forward(w, http.MethodPost, "/license", r.URL.RawQuery, adamID, raw)
 }
 
+func (m *Manager) handleDecryptSample(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		failure("method not allowed").write(w)
+		return
+	}
+	var body struct {
+		AdamID any `json:"adamId"`
+		URI    any `json:"uri"`
+		Sample any `json:"sample"`
+	}
+	raw, msg := readObject(r, &body)
+	if msg != "" {
+		failure(msg).write(w)
+		return
+	}
+	adamID, ok1 := body.AdamID.(string)
+	uri, ok2 := body.URI.(string)
+	sample, ok3 := body.Sample.(string)
+	if !ok1 || !ok2 || !ok3 || adamID == "" || uri == "" || sample == "" {
+		failure("adamId, uri and sample must be non-empty strings").write(w)
+		return
+	}
+	m.forward(w, http.MethodPost, "/decrypt-sample", r.URL.RawQuery, adamID, raw)
+}
+
 // forward sends the request to the candidates for adamID in turn and writes
 // back the first final answer.
 func (m *Manager) forward(w http.ResponseWriter, method, route, rawQuery, adamID string, body []byte) {
