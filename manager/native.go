@@ -129,8 +129,9 @@ func copyPrivateFile(src, dst string) error {
 // per-account native-lite-server in serving mode.
 func nativeServeCommand(runtimeDir, accountDir string, port int, proxy string) (args []string, env []string) {
 	if nativeHostGOOS == "darwin" {
+		libDir := nativeRuntimeLibDir(runtimeDir)
 		args = []string{
-			"--runtime-dir", nativeRuntimeLibDir(runtimeDir),
+			"--runtime-dir", libDir,
 			"--base-dir", accountDir,
 			"--serve",
 			"--host", "127.0.0.1",
@@ -139,6 +140,8 @@ func nativeServeCommand(runtimeDir, accountDir string, port int, proxy string) (
 		if proxy != "" {
 			args = append(args, "--proxy", proxy)
 		}
+		// native_server.cpp reads NATIVE_RUNTIME_DIR for /key template capture.
+		env = append(env, "NATIVE_RUNTIME_DIR="+libDir, "NATIVE_LITE_RUNTIME_DIR="+libDir)
 		return args, env
 	}
 	args = []string{
