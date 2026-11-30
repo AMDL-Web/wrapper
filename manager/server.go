@@ -103,6 +103,7 @@ type instanceStatus struct {
 	Name         string        `json:"name"`
 	Ready        bool          `json:"ready"`
 	Capabilities *capabilities `json:"capabilities,omitempty"`
+	KeyEpoch     uint64        `json:"keyEpoch,omitempty"`
 }
 
 func (m *Manager) handleStatus(w http.ResponseWriter, _ *http.Request) {
@@ -113,6 +114,7 @@ func (m *Manager) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	hasCaps := false
 	allKey := true
 	anyDecryptSample := false
+	var keyEpochSum uint64
 	for _, a := range m.accounts {
 		ready := a.ready()
 		var instCaps *capabilities
@@ -120,7 +122,7 @@ func (m *Manager) handleStatus(w http.ResponseWriter, _ *http.Request) {
 			c := *a.caps
 			instCaps = &c
 		}
-		instances = append(instances, instanceStatus{ID: a.id, Region: a.region, Name: a.name, Ready: ready, Capabilities: instCaps})
+		instances = append(instances, instanceStatus{ID: a.id, Region: a.region, Name: a.name, Ready: ready, Capabilities: instCaps, KeyEpoch: a.keyEpoch})
 		if ready {
 			if key := strings.ToLower(a.region); !seen[key] {
 				seen[key] = true
@@ -135,11 +137,15 @@ func (m *Manager) handleStatus(w http.ResponseWriter, _ *http.Request) {
 					anyDecryptSample = true
 				}
 			}
+			keyEpochSum += a.keyEpoch
 		}
 	}
 	data := map[string]any{"regions": regions, "clientCount": len(m.accounts), "ready": m.ready, "instances": instances}
 	if hasCaps {
 		data["capabilities"] = capabilities{Key: allKey, DecryptSample: anyDecryptSample}
+	}
+	if keyEpochSum > 0 {
+		data["keyEpoch"] = keyEpochSum
 	}
 	m.mu.Unlock()
 	success(data).write(w)

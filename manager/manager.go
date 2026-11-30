@@ -37,6 +37,7 @@ type account struct {
 	// deadRegion is the region of a dead session, back if it recovers.
 	deadRegion string
 	caps       *capabilities
+	keyEpoch   uint64
 	port       int
 	proc       *process
 	run        *serviceRun
@@ -220,8 +221,14 @@ func (m *Manager) superviseLoop(a *account, run *serviceRun, p *process) {
 				if isClosed(run.stop) {
 					return
 				}
-				m.logger.Printf("wrapper %s did not start: %v; retrying in %s", a.short(), err, backoff)
-				if !waitOrStop(run.stop, backoff) {
+				wait := backoff
+				if m.cfg.launcher == "native" && backoff == m.restartMin {
+					// macOS native startup can occasionally hit a transient
+					// session_lease SIGSEGV; retry quickly once before backing off.
+					wait = min(500*time.Millisecond, m.restartMin)
+				}
+				m.logger.Printf("wrapper %s did not start: %v; retrying in %s", a.short(), err, wait)
+				if !waitOrStop(run.stop, wait) {
 					return
 				}
 				backoff = min(2*backoff, m.restartMax)
@@ -307,14 +314,14 @@ func (m *Manager) startService(a *account, stop <-chan struct{}) (*process, erro
 		return nil, err
 	}
 	watch.setProcess(p)
-	region, caps, err := m.waitRegion(p, port, stop)
+	region, caps, keyEpoch, err := m.waitRegion(p, port, stop)
 	if err != nil {
 		p.kill()
 		m.releasePort(port)
 		return nil, err
 	}
 	m.mu.Lock()
-	a.proc, a.port, a.region, a.dead, a.caps = p, port, region, false, caps
+	a.proc, a.port, a.region, a.dead, a.caps, a.keyEpoch = p, port, region, false, caps, keyEpoch
 	m.markUp(a)
 	m.mu.Unlock()
 	m.logger.Printf("wrapper %s is up in region %s on port %d", a.short(), region, port)
@@ -324,34 +331,34 @@ func (m *Manager) startService(a *account, stop <-chan struct{}) (*process, erro
 
 // waitRegion polls lite's /status until it reports a region, the process
 // exits, stop closes or readyTimeout passes.
-func (m *Manager) waitRegion(p *process, port int, stop <-chan struct{}) (string, *capabilities, error) {
+func (m *Manager) waitRegion(p *process, port int, stop <-chan struct{}) (string, *capabilities, uint64, error) {
 	deadline := time.NewTimer(m.readyTimeout)
 	defer deadline.Stop()
 	for {
-		if region, caps := m.liteStatus(port); region != "" {
-			return region, caps, nil
+		if region, caps, epoch := m.liteStatus(port); region != "" {
+			return region, caps, epoch, nil
 		}
 		select {
 		case <-p.done:
-			return "", nil, fmt.Errorf("it exited (%s) before reporting a region", exitText(p))
+			return "", nil, 0, fmt.Errorf("it exited (%s) before reporting a region", exitText(p))
 		case <-stop:
-			return "", nil, errors.New("stopped")
+			return "", nil, 0, errors.New("stopped")
 		case <-deadline.C:
-			return "", nil, fmt.Errorf("it reported no region within %s", m.readyTimeout)
+			return "", nil, 0, fmt.Errorf("it reported no region within %s", m.readyTimeout)
 		case <-time.After(m.pollEvery):
 		}
 	}
 }
 
-// liteStatus reads the first region and optional capabilities block from lite's
-// GET /status on port.
-func (m *Manager) liteStatus(port int) (string, *capabilities) {
+// liteStatus reads the first region, optional capabilities block, and optional
+// keyEpoch from lite's GET /status on port.
+func (m *Manager) liteStatus(port int) (string, *capabilities, uint64) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:"+strconv.Itoa(port)+"/status", nil)
 	resp, err := m.lites.Do(req)
 	if err != nil {
-		return "", nil
+		return "", nil, 0
 	}
 	defer resp.Body.Close()
 	var body struct {
@@ -359,12 +366,13 @@ func (m *Manager) liteStatus(port int) (string, *capabilities) {
 		Data struct {
 			Regions      []string      `json:"regions"`
 			Capabilities *capabilities `json:"capabilities"`
+			KeyEpoch     uint64        `json:"keyEpoch"`
 		} `json:"data"`
 	}
 	if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body) != nil || body.Code == nil || *body.Code != 0 || len(body.Data.Regions) == 0 {
-		return "", nil
+		return "", nil, 0
 	}
-	return strings.TrimSpace(body.Data.Regions[0]), body.Data.Capabilities
+	return strings.TrimSpace(body.Data.Regions[0]), body.Data.Capabilities, body.Data.KeyEpoch
 }
 
 // markUp records that a came up; the manager is ready once every account
@@ -397,7 +405,7 @@ func (m *Manager) down(a *account, p *process) {
 		return
 	}
 	delete(m.ports, a.port)
-	a.proc, a.port, a.region, a.dead, a.deadRegion, a.caps = nil, 0, "", false, "", nil
+	a.proc, a.port, a.region, a.dead, a.deadRegion, a.caps, a.keyEpoch = nil, 0, "", false, "", nil, 0
 }
 
 // claimPort picks a free loopback port no running service of this manager
