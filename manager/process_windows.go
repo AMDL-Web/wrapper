@@ -64,6 +64,7 @@ type winJobExtLimitInfoStruct struct {
 // flashing a console window when launched from a GUI host app.
 func ownGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
 		CreationFlags: winCreateNewProcessGroup | winCreateNoWindow,
 	}
 }
