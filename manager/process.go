@@ -9,6 +9,8 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -20,8 +22,11 @@ type process struct {
 	done  chan struct{} // closed once the launcher has exited
 	// output is closed once every line was handed on: the last process
 	// holding the pipe has exited.
-	output chan struct{}
-	err    error // the launcher's exit, valid after done
+	output        chan struct{}
+	err           error // the launcher's exit, valid after done
+	groupCleanup  func(kill bool)
+	groupOnce     sync.Once
+	budgetRecycle atomic.Bool
 }
 
 type processOptions struct {
@@ -67,7 +72,13 @@ func startProcessWithOptions(path, dir string, args []string, opts processOption
 		return nil, err
 	}
 	w.Close()
-	p := &process{cmd: cmd, stdin: stdin, done: make(chan struct{}), output: make(chan struct{})}
+	p := &process{
+		cmd:          cmd,
+		stdin:        stdin,
+		done:         make(chan struct{}),
+		output:       make(chan struct{}),
+		groupCleanup: attachGroup(cmd),
+	}
 	go func() {
 		defer close(p.output)
 		defer r.Close()
@@ -107,14 +118,25 @@ func (p *process) exitCode() int {
 	return -1
 }
 
+func (p *process) markBudgetRecycle() { p.budgetRecycle.Store(true) }
+
+func (p *process) budgetRecycled() bool { return p.budgetRecycle.Load() }
+
 // kill sends SIGKILL to the whole group and waits for the launcher. A group
 // member that outlives the launcher is killed too.
 func (p *process) kill() {
 	if p.stdin != nil {
 		_ = p.stdin.Close()
 	}
+	if p.groupCleanup != nil {
+		p.groupCleanup(true)
+	}
 	signalGroup(p.cmd, true)
 	<-p.done
+	if p.groupCleanup != nil {
+		p.groupCleanup(true)
+		p.groupOnce.Do(func() { p.groupCleanup(false) })
+	}
 	signalGroup(p.cmd, true)
 }
 

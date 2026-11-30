@@ -15,6 +15,8 @@ func ownGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
+func attachGroup(*exec.Cmd) func(bool) { return nil }
+
 // signalGroup sends SIGKILL (kill) or SIGTERM to cmd's process group.
 func signalGroup(cmd *exec.Cmd, kill bool) {
 	if cmd.Process == nil {

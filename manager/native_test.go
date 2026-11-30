@@ -266,3 +266,107 @@ func fakeNativeLite(args []string) int {
 	}
 	return 2
 }
+
+func TestWindowsNativeCommandsAndBudgets(t *testing.T) {
+	origGOOS := nativeHostGOOS
+	nativeHostGOOS = "windows"
+	defer func() { nativeHostGOOS = origGOOS }()
+
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "native-lite-server.exe")
+	if err := os.WriteFile(exe, []byte("stub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := nativeServerBinary(dir); got != exe {
+		t.Fatalf("nativeServerBinary = %q, want %q", got, exe)
+	}
+	args, env := nativeServeCommand(dir, `C:\acc\1`, 12345, "http://127.0.0.1:7890")
+	if len(env) != 0 {
+		t.Fatalf("unexpected env: %v", env)
+	}
+	wantServe := []string{"--runtime-dir", dir, "--base-dir", `C:\acc\1`, "--host", "127.0.0.1", "--port", "12345", "--log-level", "info", "--proxy", "http://127.0.0.1:7890"}
+	if strings.Join(args, " ") != strings.Join(wantServe, " ") {
+		t.Fatalf("nativeServeCommand = %v, want %v", args, wantServe)
+	}
+	largs, _, jsonStdin := nativeLoginCommand(dir, `C:\acc\1`, "u@x.com", "pw", "")
+	if jsonStdin {
+		t.Fatal("windows nativeLoginCommand should not use jsonStdin")
+	}
+	wantLogin := []string{"--runtime-dir", dir, "--login", "u@x.com:pw", "--code-from-file", "--base-dir", `C:\acc\1`}
+	if strings.Join(largs, " ") != strings.Join(wantLogin, " ") {
+		t.Fatalf("nativeLoginCommand = %v, want %v", largs, wantLogin)
+	}
+
+	if got := nativeMaxHandles(); got != 500000 {
+		t.Fatalf("default windows nativeMaxHandles = %d, want 500000", got)
+	}
+	if got := nativeMaxRSSKB(); got != 1536*1024 {
+		t.Fatalf("default windows nativeMaxRSSKB = %d, want %d", got, 1536*1024)
+	}
+	t.Setenv("WRAPPER_MANAGER_MAX_HANDLES", "1234")
+	t.Setenv("WRAPPER_MANAGER_MAX_RSS_MB", "512")
+	if got := nativeMaxHandles(); got != 1234 {
+		t.Fatalf("override nativeMaxHandles = %d, want 1234", got)
+	}
+	if got := nativeMaxRSSKB(); got != 512*1024 {
+		t.Fatalf("override nativeMaxRSSKB = %d, want %d", got, 512*1024)
+	}
+}
+
+func TestNativeStatsBudgetRecycleAndEpochRefresh(t *testing.T) {
+	t.Setenv("WRAPPER_MANAGER_MAX_HANDLES", "100")
+
+	var epochVal = 1
+	epochSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"code":0,"data":{"regions":["us"],"name":"","keyEpoch":%d,"capabilities":{"key":true,"decryptSample":true}}}`, epochVal)
+	}))
+	defer epochSrv.Close()
+	var port int
+	_, _ = fmt.Sscanf(strings.TrimPrefix(epochSrv.URL, "http://127.0.0.1:"), "%d", &port)
+
+	m := newManager(config{launcher: "native", nativeRuntime: t.TempDir(), dataDir: t.TempDir()}, log.New(io.Discard, "", 0))
+	a := newAccount(instanceID("epoch@example.com"), "epoch@example.com")
+	p, err := startProcess("sh", t.TempDir(), []string{"-c", "sleep 30"}, func(string) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.kill()
+
+	m.mu.Lock()
+	a.proc, a.port, a.region, a.keyEpoch = p, port, "us", 1
+	m.accounts = append(m.accounts, a)
+	m.ready = true
+	m.mu.Unlock()
+
+	epochVal = 4
+	srv := httptest.NewServer(m.mainServer().Handler)
+	defer srv.Close()
+	resp, err := http.Get(srv.URL + "/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st struct {
+		Data struct {
+			KeyEpoch uint64 `json:"keyEpoch"`
+		} `json:"data"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&st)
+	resp.Body.Close()
+	if st.Data.KeyEpoch != 4 {
+		t.Fatalf("refreshed keyEpoch = %d, want 4", st.Data.KeyEpoch)
+	}
+
+	// Trigger handle-budget recycle via [stats] log line.
+	watch := &sessionWatch{m: m, a: a}
+	watch.setProcess(p)
+	watch.see("[stats] rss_kb=250000 threads=18 handles=150 key_ctx=1 kd_epoch=1")
+	select {
+	case <-p.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected process to be recycled after exceeding handle budget")
+	}
+	if !p.budgetRecycled() {
+		t.Fatal("expected budgetRecycled() to be true")
+	}
+}

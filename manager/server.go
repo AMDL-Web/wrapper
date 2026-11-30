@@ -107,6 +107,7 @@ type instanceStatus struct {
 }
 
 func (m *Manager) handleStatus(w http.ResponseWriter, _ *http.Request) {
+	m.refreshNativeEpochs()
 	m.mu.Lock()
 	regions := []string{}
 	seen := map[string]bool{}
