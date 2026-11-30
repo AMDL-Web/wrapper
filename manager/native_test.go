@@ -201,6 +201,109 @@ func TestNativeLauncherEndToEnd(t *testing.T) {
 	}
 }
 
+func TestNativeLauncherLinuxEndToEnd(t *testing.T) {
+	origGOOS := nativeHostGOOS
+	nativeHostGOOS = "linux"
+	defer func() { nativeHostGOOS = origGOOS }()
+
+	dataDir := t.TempDir()
+	runtimeDir := t.TempDir()
+	script := filepath.Join(runtimeDir, "native-lite-server")
+	body := fmt.Sprintf("#!/bin/sh\nexec env FAKE_NATIVE_LITE_LINUX=1 %q \"$@\"\n", os.Args[0])
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	id := instanceID("linux-seed@example.com")
+	accDir := filepath.Join(dataDir, "instances", id)
+	if err := os.MkdirAll(accDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(accDir, "ANDROID_ID"), []byte("a1b2c3d4e5f60718\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeRegistry(filepath.Join(dataDir, "instances.json"), []regEntry{{ID: id, Name: "linux-seed@example.com"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	m := newManager(config{
+		launcher:      "native",
+		nativeRuntime: runtimeDir,
+		dataDir:       dataDir,
+	}, log.New(io.Discard, "", 0))
+	m.readyTimeout = 10 * time.Second
+	m.pollEvery = 50 * time.Millisecond
+	m.restartMin = 100 * time.Millisecond
+	m.boot()
+	defer m.stopAll(2 * time.Second)
+
+	srv := httptest.NewServer(m.mainServer().Handler)
+	defer srv.Close()
+
+	deadline := time.Now().Add(5 * time.Second)
+	ready := false
+	for time.Now().Before(deadline) {
+		resp, err := http.Get(srv.URL + "/status")
+		if err == nil {
+			var st struct {
+				Code int `json:"code"`
+				Data struct {
+					Ready        bool          `json:"ready"`
+					KeyEpoch     uint64        `json:"keyEpoch"`
+					Capabilities *capabilities `json:"capabilities"`
+					Instances    []struct {
+						ID    string `json:"id"`
+						Ready bool   `json:"ready"`
+					} `json:"instances"`
+				} `json:"data"`
+			}
+			_ = json.NewDecoder(resp.Body).Decode(&st)
+			resp.Body.Close()
+			if st.Code == 0 && st.Data.Ready && len(st.Data.Instances) == 1 && st.Data.Instances[0].Ready {
+				if st.Data.Capabilities == nil || !st.Data.Capabilities.Key || !st.Data.Capabilities.DecryptSample {
+					t.Fatalf("unexpected Linux capabilities: %+v", st.Data.Capabilities)
+				}
+				if st.Data.KeyEpoch != 1 {
+					t.Fatalf("keyEpoch = %d, want 1", st.Data.KeyEpoch)
+				}
+				ready = true
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatal("seeded Linux native account did not become ready")
+	}
+
+	// Verify Linux --login + --code-from-file 2FA flow.
+	loginResp, err := http.Post(srv.URL+"/login", "application/json", strings.NewReader(`{"username":"linux-2fa@example.com","password":"secret"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var loginEnv struct {
+		Code int `json:"code"`
+	}
+	_ = json.NewDecoder(loginResp.Body).Decode(&loginEnv)
+	loginResp.Body.Close()
+	if loginEnv.Code != 2 {
+		t.Fatalf("expected 2FA prompt code=2, got %d", loginEnv.Code)
+	}
+
+	codeResp, err := http.Post(srv.URL+"/login", "application/json", strings.NewReader(`{"username":"linux-2fa@example.com","password":"secret","code":"654321"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var codeEnv struct {
+		Code int `json:"code"`
+	}
+	_ = json.NewDecoder(codeResp.Body).Decode(&codeEnv)
+	codeResp.Body.Close()
+	if codeEnv.Code != 0 {
+		t.Fatalf("expected Linux login completion code=0, got %d", codeEnv.Code)
+	}
+}
+
 func fakeNativeLite(args []string) int {
 	opts := map[string]string{}
 	var mode string
@@ -265,4 +368,55 @@ func fakeNativeLite(args []string) int {
 		return 0
 	}
 	return 2
+}
+
+func fakeNativeLiteLinux(args []string) int {
+	opts := map[string]string{}
+	codeFromFile := false
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--code-from-file" {
+			codeFromFile = true
+			continue
+		}
+		if i+1 < len(args) && strings.HasPrefix(args[i], "--") {
+			opts[strings.TrimPrefix(args[i], "--")] = args[i+1]
+			i++
+		}
+	}
+	dir := opts["base-dir"]
+	if login := opts["login"]; login != "" {
+		user, _, ok := strings.Cut(login, ":")
+		if !ok || user == "" || !codeFromFile {
+			return 2
+		}
+		if strings.Contains(user, "2fa") {
+			codePath := filepath.Join(dir, "2fa.txt")
+			fmt.Fprintf(os.Stderr, "[!] Enter your 2FA code into %s\n", codePath)
+			code := ""
+			for range 200 {
+				if raw, err := os.ReadFile(codePath); err == nil {
+					code = strings.TrimSpace(string(raw))
+					break
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			if code != "654321" {
+				return 1
+			}
+		}
+		_ = os.WriteFile(filepath.Join(dir, "STOREFRONT_ID"), []byte("jp"), 0o600)
+		_ = os.WriteFile(filepath.Join(dir, "MUSIC_TOKEN"), []byte("tok-"+user), 0o600)
+		return 0
+	}
+	port := opts["port"]
+	if port == "" || opts["runtime-dir"] == "" || dir == "" {
+		return 2
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/status", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":0,"data":{"regions":["jp"],"name":"linux-seed@example.com","keyEpoch":1,"capabilities":{"key":true,"decryptSample":true},"nativeInit":"ok"}}`))
+	})
+	_ = http.ListenAndServe("127.0.0.1:"+port, mux)
+	return 0
 }
