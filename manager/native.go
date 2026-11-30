@@ -129,10 +129,15 @@ func copyPrivateFile(src, dst string) error {
 // per-account native-lite-server in serving mode.
 func nativeServeCommand(runtimeDir, accountDir string, port int, proxy string) (args []string, env []string) {
 	if nativeHostGOOS == "darwin" {
-		args = []string{"--serve", accountDir, strconv.Itoa(port)}
-		env = append(env, "NATIVE_LITE_RUNTIME_DIR="+nativeRuntimeLibDir(runtimeDir))
+		args = []string{
+			"--runtime-dir", nativeRuntimeLibDir(runtimeDir),
+			"--base-dir", accountDir,
+			"--serve",
+			"--host", "127.0.0.1",
+			"--port", strconv.Itoa(port),
+		}
 		if proxy != "" {
-			env = append(env, "all_proxy="+proxy, "ALL_PROXY="+proxy)
+			args = append(args, "--proxy", proxy)
 		}
 		return args, env
 	}
@@ -149,14 +154,19 @@ func nativeServeCommand(runtimeDir, accountDir string, port int, proxy string) (
 	return args, env
 }
 
-// nativeLoginCommand returns the argv, extra env, and whether the login child
-// uses macOS core_loader's stdin-JSON --authenticate protocol.
-func nativeLoginCommand(runtimeDir, accountDir, username, password, proxy string) (args []string, env []string, jsonStdin bool) {
+// nativeLoginCommand returns the argv, extra env, and whether credentials are
+// written as one JSON line on stdin (avoiding password exposure in argv on
+// macOS). Both platforms consume 2FA codes from <accountDir>/2fa.txt.
+func nativeLoginCommand(runtimeDir, accountDir, username, password, proxy string) (args []string, env []string, jsonStdinCreds bool) {
 	if nativeHostGOOS == "darwin" {
-		args = []string{"--authenticate", accountDir}
-		env = append(env, "NATIVE_LITE_RUNTIME_DIR="+nativeRuntimeLibDir(runtimeDir))
+		args = []string{
+			"--runtime-dir", nativeRuntimeLibDir(runtimeDir),
+			"--base-dir", accountDir,
+			"--authenticate",
+			"--code-from-file", filepath.Join(accountDir, "2fa.txt"),
+		}
 		if proxy != "" {
-			env = append(env, "all_proxy="+proxy, "ALL_PROXY="+proxy)
+			args = append(args, "--proxy", proxy)
 		}
 		return args, env, true
 	}
@@ -199,21 +209,6 @@ func formatDarwinAuthCredentials(username, password string) ([]byte, error) {
 	}{Username: username, Password: password})
 	if err != nil {
 		return nil, fmt.Errorf("encode credentials: %w", err)
-	}
-	return append(raw, '\n'), nil
-}
-
-func formatDarwinAuthVerifyCode(challenge int, code string) ([]byte, error) {
-	if challenge <= 0 {
-		challenge = 1
-	}
-	raw, err := json.Marshal(struct {
-		Method    string `json:"method"`
-		Challenge int    `json:"challenge"`
-		Code      string `json:"code"`
-	}{Method: "verify-code", Challenge: challenge, Code: strings.TrimSpace(code)})
-	if err != nil {
-		return nil, fmt.Errorf("encode 2fa code: %w", err)
 	}
 	return append(raw, '\n'), nil
 }

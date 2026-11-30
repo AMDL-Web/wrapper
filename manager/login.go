@@ -345,31 +345,12 @@ func (m *Manager) submitCode(ctx context.Context, username, code string) reply {
 	id := instanceID(username)
 	m.mu.Lock()
 	l := m.logins[id]
-	var jsonStdin bool
-	var challenge int
-	var proc *process
-	if l != nil {
-		jsonStdin, challenge, proc = l.jsonStdin, l.challenge, l.proc
-	}
 	m.mu.Unlock()
 	if l == nil || !isClosed(l.prompted) || isClosed(l.aborted) || isClosed(l.settled) {
 		return failure(msgNoPending)
 	}
-	if jsonStdin {
-		if proc == nil || proc.stdin == nil {
-			return failure(msgNoPending)
-		}
-		payload, err := formatDarwinAuthVerifyCode(challenge, code)
-		if err != nil {
-			return failure(err.Error())
-		}
-		if _, err := proc.stdin.Write(payload); err != nil {
-			return failure(fmt.Sprintf("writing the code failed: %v", err))
-		}
-	} else {
-		if err := writeFileDurably(filepath.Join(l.dir, "2fa.txt"), []byte(strings.TrimSpace(code)+"\n")); err != nil {
-			return failure(fmt.Sprintf("writing the code failed: %v", err))
-		}
+	if err := writeFileDurably(filepath.Join(l.dir, "2fa.txt"), []byte(strings.TrimSpace(code)+"\n")); err != nil {
+		return failure(fmt.Sprintf("writing the code failed: %v", err))
 	}
 	return m.waitLogin(ctx, l, false)
 }

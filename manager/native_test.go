@@ -202,8 +202,21 @@ func TestNativeLauncherEndToEnd(t *testing.T) {
 }
 
 func fakeNativeLite(args []string) int {
-	if len(args) >= 2 && args[0] == "--authenticate" {
-		dir := args[1]
+	opts := map[string]string{}
+	var mode string
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--serve", "--authenticate":
+			mode = args[i]
+		default:
+			if i+1 < len(args) && strings.HasPrefix(args[i], "--") {
+				opts[strings.TrimPrefix(args[i], "--")] = args[i+1]
+				i++
+			}
+		}
+	}
+	dir := opts["base-dir"]
+	if mode == "--authenticate" {
 		sc := bufio.NewScanner(os.Stdin)
 		if !sc.Scan() {
 			return 1
@@ -217,15 +230,19 @@ func fakeNativeLite(args []string) int {
 		}
 		if strings.Contains(creds.Username, "2fa") {
 			fmt.Println(`{"event":"twoFactorRequired","challenge":1,"timeoutSeconds":180}`)
-			if !sc.Scan() {
-				return 1
+			codePath := opts["code-from-file"]
+			if codePath == "" {
+				codePath = filepath.Join(dir, "2fa.txt")
 			}
-			var verify struct {
-				Method    string `json:"method"`
-				Challenge int    `json:"challenge"`
-				Code      string `json:"code"`
+			code := ""
+			for range 200 {
+				if raw, err := os.ReadFile(codePath); err == nil {
+					code = strings.TrimSpace(string(raw))
+					break
+				}
+				time.Sleep(25 * time.Millisecond)
 			}
-			if json.Unmarshal(sc.Bytes(), &verify) != nil || verify.Method != "verify-code" || verify.Code != "123456" {
+			if code != "123456" {
 				return 1
 			}
 		}
@@ -233,12 +250,12 @@ func fakeNativeLite(args []string) int {
 		_ = os.WriteFile(filepath.Join(dir, "MUSIC_TOKEN"), []byte("tok-"+creds.Username), 0o600)
 		return 0
 	}
-	if len(args) >= 3 && args[0] == "--serve" {
-		port := args[2]
+	if mode == "--serve" {
+		port := opts["port"]
 		mux := http.NewServeMux()
 		mux.HandleFunc("/status", func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"code":0,"data":{"regions":["us"],"name":"","capabilities":{"key":false,"decryptSample":true}}}`))
+			_, _ = w.Write([]byte(`{"code":0,"data":{"regions":["us"],"name":"","keyEpoch":3,"capabilities":{"key":false,"decryptSample":true}}}`))
 		})
 		mux.HandleFunc("/decrypt-sample", func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
