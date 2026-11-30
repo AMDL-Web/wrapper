@@ -245,9 +245,9 @@ func (m *Manager) superviseLoop(a *account, run *serviceRun, p *process) {
 			}
 			wait := backoff
 			nextBackoff := min(2*backoff, m.restartMax)
-			if m.cfg.launcher == "native" && p.exitCode() == 124 {
-				// Exit 124 is native-lite's intentional watchdog recycle;
-				// restart promptly without exponential backoff.
+			if m.cfg.launcher == "native" && (p.exitCode() == 124 || p.budgetRecycled()) {
+				// Exit 124 (watchdog) and budget recycles (handle/RSS ceiling)
+				// are intentional native-lite restarts; respawn promptly.
 				wait = min(250*time.Millisecond, m.restartMin)
 				nextBackoff = m.restartMin
 			}
@@ -519,13 +519,14 @@ func exitText(p *process) string {
 // cached one) twice in a row means the same. A refresh that does get one
 // clears it.
 type sessionWatch struct {
-	m        *Manager
-	a        *account
-	mu       sync.Mutex
-	p        *process
-	early    []string // lines seen before the process was known
-	stale    bool     // the current refresh got no new token
-	failures int      // refreshes in a row without a new token
+	m           *Manager
+	a           *account
+	mu          sync.Mutex
+	p           *process
+	early       []string // lines seen before the process was known
+	stale       bool     // the current refresh got no new token
+	failures    int      // refreshes in a row without a new token
+	recycleOnce sync.Once
 	// pending is why the session died, seen before the service was up.
 	pending string
 }
@@ -580,6 +581,107 @@ func (w *sessionWatch) see(line string) {
 		w.refreshed(false)
 	case strings.Contains(line, "background token refresh completed"):
 		w.refreshed(!w.stale)
+	case strings.HasPrefix(line, "[stats] "):
+		w.checkResourceBudget(line, w.p)
+	}
+}
+
+func nativeBudgetEnv(names []string, fallback uint64) uint64 {
+	for _, name := range names {
+		if raw := strings.TrimSpace(os.Getenv(name)); raw != "" {
+			if v, err := strconv.ParseUint(raw, 10, 64); err == nil {
+				return v
+			}
+		}
+	}
+	return fallback
+}
+
+func nativeMaxHandles() uint64 {
+	var def uint64
+	if nativeHostGOOS == "windows" {
+		def = 500000
+	}
+	return nativeBudgetEnv([]string{"WRAPPER_MANAGER_MAX_HANDLES", "NATIVE_MAX_HANDLES"}, def)
+}
+
+func nativeMaxRSSKB() uint64 {
+	var defMB uint64
+	if nativeHostGOOS == "windows" {
+		defMB = 1536
+	}
+	return nativeBudgetEnv([]string{"WRAPPER_MANAGER_MAX_RSS_MB", "NATIVE_MAX_RSS_MB"}, defMB) * 1024
+}
+
+func parseNativeStats(line string) (rssKB, handles uint64) {
+	for _, field := range strings.Fields(line) {
+		if v, ok := strings.CutPrefix(field, "rss_kb="); ok {
+			if n, err := strconv.ParseUint(v, 10, 64); err == nil {
+				rssKB = n
+			}
+		} else if v, ok := strings.CutPrefix(field, "handles="); ok {
+			if n, err := strconv.ParseUint(v, 10, 64); err == nil {
+				handles = n
+			}
+		}
+	}
+	return rssKB, handles
+}
+
+func (w *sessionWatch) checkResourceBudget(line string, p *process) {
+	if p == nil || w.m.cfg.launcher != "native" {
+		return
+	}
+	rssKB, handles := parseNativeStats(line)
+	maxHandles := nativeMaxHandles()
+	maxRSSKB := nativeMaxRSSKB()
+	hitHandles := maxHandles > 0 && handles >= maxHandles
+	hitRSS := maxRSSKB > 0 && rssKB >= maxRSSKB
+	if !hitHandles && !hitRSS {
+		return
+	}
+	w.recycleOnce.Do(func() {
+		w.m.logger.Printf("wrapper %s exceeded budget (rss_kb=%d max_rss_kb=%d handles=%d max_handles=%d); recycling",
+			w.a.short(), rssKB, maxRSSKB, handles, maxHandles)
+		p.markBudgetRecycle()
+		go p.kill()
+	})
+}
+
+// refreshNativeEpochs queries live /status for running native accounts so
+// background lease rotations are reflected in GET /status keyEpoch.
+func (m *Manager) refreshNativeEpochs() {
+	if m.cfg.launcher != "native" {
+		return
+	}
+	type target struct {
+		a    *account
+		p    *process
+		port int
+	}
+	m.mu.Lock()
+	var targets []target
+	for _, a := range m.accounts {
+		if a.ready() && a.proc != nil && a.port > 0 {
+			targets = append(targets, target{a: a, p: a.proc, port: a.port})
+		}
+	}
+	m.mu.Unlock()
+	for _, t := range targets {
+		region, caps, epoch := m.liteStatus(t.port)
+		if region == "" {
+			continue
+		}
+		m.mu.Lock()
+		if t.a.proc == t.p {
+			if caps != nil {
+				t.a.caps = caps
+			}
+			if epoch > 0 {
+				t.a.keyEpoch = epoch
+			}
+		}
+		m.mu.Unlock()
 	}
 }
 

@@ -107,17 +107,32 @@ class Elf:
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     report = "--report" in sys.argv
+    lib64_only = "--lib64-only" in sys.argv
     if len(args) != 1:
         raise SystemExit(__doc__)
     root = args[0]
     lib = os.path.join(root, "system", "lib64")
+    if lib64_only and not os.path.isdir(lib):
+        lib = root
     present = {n for n in os.listdir(lib) if n.endswith(".so")}
     missing = KEEP - present
     if missing:
         raise SystemExit(f"KEEP names libraries the rootfs does not have: {sorted(missing)}")
     removed = sorted(present - KEEP)
 
-    targets = [os.path.join(root, "system", "bin", "lite")] + [os.path.join(lib, n) for n in sorted(KEEP)]
+    lite_bin = os.path.join(root, "system", "bin", "lite")
+    if lib64_only or not os.path.isfile(lite_bin):
+        roots = [
+            os.path.join(lib, "libandroidappmusic.so"),
+            os.path.join(lib, "libCoreFP.so"),
+            os.path.join(lib, "libCoreADI.so"),
+        ]
+        targets = [os.path.join(lib, n) for n in sorted(KEEP)]
+        expected_reached = KEEP - {"libandroidappmusic.so", "libCoreFP.so", "libCoreADI.so"}
+    else:
+        roots = [lite_bin]
+        targets = [lite_bin] + [os.path.join(lib, n) for n in sorted(KEEP)]
+        expected_reached = KEEP
     cut = 0
     for path in targets:
         elf = Elf(path)
@@ -139,8 +154,8 @@ def main():
             elf.save()
 
     # Everything a kept library lists must now be kept or provided by the
-    # loader, and every kept library must be reachable from lite.
-    reached, todo = set(), [targets[0]]
+    # loader, and every kept library must be reachable from the roots.
+    reached, todo = set(), list(roots)
     while todo:
         for _, n in Elf(todo.pop()).needed():
             if n in present and n not in KEEP:
@@ -148,8 +163,8 @@ def main():
             if n in KEEP and n not in reached:
                 reached.add(n)
                 todo.append(os.path.join(lib, n))
-    if reached != KEEP:
-        raise SystemExit(f"KEEP names libraries lite does not reach: {sorted(KEEP - reached)}")
+    if not expected_reached.issubset(reached):
+        raise SystemExit(f"KEEP names libraries roots do not reach: {sorted(expected_reached - reached)}")
 
     freed = 0
     for n in removed:
