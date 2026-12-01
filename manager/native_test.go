@@ -132,7 +132,7 @@ func TestNativeLauncherEndToEnd(t *testing.T) {
 			_ = json.NewDecoder(resp.Body).Decode(&st)
 			resp.Body.Close()
 			if st.Code == 0 && st.Data.Ready && len(st.Data.Instances) == 1 && st.Data.Instances[0].Ready {
-				if st.Data.Capabilities == nil || st.Data.Capabilities.Key || !st.Data.Capabilities.DecryptSample {
+				if st.Data.Capabilities == nil || st.Data.Capabilities.Key || st.Data.Capabilities.DecryptSample {
 					t.Fatalf("unexpected capabilities: %+v", st.Data.Capabilities)
 				}
 				break
@@ -141,22 +141,15 @@ func TestNativeLauncherEndToEnd(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 
-	// Verify POST /decrypt-sample forwards to native-lite-server.
+	// Verify POST /decrypt-sample is not exposed externally by wrapper-manager.
 	decReq := `{"adamId":"0","uri":"skd://itunes.apple.com/P000000000/s1/e1","sample":"AAAAAAAAAAAAAAAAAAAAAA=="}`
 	resp, err := http.Post(srv.URL+"/decrypt-sample", "application/json", strings.NewReader(decReq))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var decEnv struct {
-		Code int `json:"code"`
-		Data struct {
-			Sample string `json:"sample"`
-		} `json:"data"`
-	}
-	_ = json.NewDecoder(resp.Body).Decode(&decEnv)
 	resp.Body.Close()
-	if decEnv.Code != 0 || decEnv.Data.Sample != "REVDUllQVEVEX1NBTVBMRQ==" {
-		t.Fatalf("unexpected /decrypt-sample response: %+v", decEnv)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("POST /decrypt-sample status = %d, want 404", resp.StatusCode)
 	}
 
 	// Verify POST /check uses /decrypt-sample fallback when key=false.
@@ -260,7 +253,7 @@ func TestNativeLauncherLinuxEndToEnd(t *testing.T) {
 			_ = json.NewDecoder(resp.Body).Decode(&st)
 			resp.Body.Close()
 			if st.Code == 0 && st.Data.Ready && len(st.Data.Instances) == 1 && st.Data.Instances[0].Ready {
-				if st.Data.Capabilities == nil || !st.Data.Capabilities.Key || !st.Data.Capabilities.DecryptSample {
+				if st.Data.Capabilities == nil || !st.Data.Capabilities.Key || st.Data.Capabilities.DecryptSample {
 					t.Fatalf("unexpected Linux capabilities: %+v", st.Data.Capabilities)
 				}
 				if st.Data.KeyEpoch != 1 {

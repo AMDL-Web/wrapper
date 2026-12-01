@@ -63,7 +63,6 @@ func (m *Manager) mainServer() *http.Server {
 	mux.HandleFunc("/key", m.resource("/key"))
 	mux.HandleFunc("/lyrics", m.resource("/lyrics"))
 	mux.HandleFunc("/license", m.handleLicense)
-	mux.HandleFunc("/decrypt-sample", m.handleDecryptSample)
 	mux.HandleFunc("/login", m.handleLogin)
 	mux.HandleFunc("/logout", m.handleLogout)
 	mux.HandleFunc("/check", m.handleCheck)
@@ -114,14 +113,12 @@ func (m *Manager) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	instances := make([]instanceStatus, 0, len(m.accounts))
 	hasCaps := false
 	allKey := true
-	anyDecryptSample := false
 	var keyEpochSum uint64
 	for _, a := range m.accounts {
 		ready := a.ready()
 		var instCaps *capabilities
 		if a.caps != nil {
-			c := *a.caps
-			instCaps = &c
+			instCaps = &capabilities{Key: a.caps.Key}
 		}
 		instances = append(instances, instanceStatus{ID: a.id, Region: a.region, Name: a.name, Ready: ready, Capabilities: instCaps, KeyEpoch: a.keyEpoch})
 		if ready {
@@ -134,16 +131,13 @@ func (m *Manager) handleStatus(w http.ResponseWriter, _ *http.Request) {
 				if !a.caps.Key {
 					allKey = false
 				}
-				if a.caps.DecryptSample {
-					anyDecryptSample = true
-				}
 			}
 			keyEpochSum += a.keyEpoch
 		}
 	}
 	data := map[string]any{"regions": regions, "clientCount": len(m.accounts), "ready": m.ready, "instances": instances}
 	if hasCaps {
-		data["capabilities"] = capabilities{Key: allKey, DecryptSample: anyDecryptSample}
+		data["capabilities"] = capabilities{Key: allKey}
 	}
 	if keyEpochSum > 0 {
 		data["keyEpoch"] = keyEpochSum
